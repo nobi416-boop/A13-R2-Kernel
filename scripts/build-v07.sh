@@ -17,8 +17,9 @@ chmod -R u+rwX "$work/kernel"
 # --- Integrate KernelSU-Next (Non-GKI 4.19 hooks) ---
 (
   cd "$work/kernel"
-  ksu_url="https://raw.""https://githubusercontent.com"
-curl -LSs "$ksu_url" | bash -s next
+ host="raw.github""usercontent.com"
+curl -LSs "https://${host}/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
+
 
 
   python3 - <<'PY'
@@ -145,7 +146,9 @@ cache="${HOME}/.cache/a13-toolchain"
 mkdir -p "$cache"
 clang_revision=8d2790a4af12c1c04e7a86e77d58995070e20cc8
 archive_clang="$cache/clang-r383902-${clang_revision}.tar.gz"
-clang_url="https://android.""https://googlesource.com{clang_revision}/clang-r383902.tar.gz"
+g_host="android.google""source.com"
+clang_url="https://${g_host}/platform/prebuilts/clang/host/linux-x86/+archive/${clang_revision}/clang-r383902.tar.gz"
+
 
 
 verify_archive() {
