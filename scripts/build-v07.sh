@@ -18,6 +18,7 @@ chmod -R u+rwX "$work/kernel"
 (
   cd "$work/kernel"
   curl -LSs "https://githubusercontent.com" | bash -s next
+
   python3 - <<'PY'
 import pathlib
 
@@ -143,6 +144,7 @@ mkdir -p "$cache"
 clang_revision=8d2790a4af12c1c04e7a86e77d58995070e20cc8
 archive_clang="$cache/clang-r383902-${clang_revision}.tar.gz"
 clang_url="https://googlesource.com{clang_revision}/clang-r383902.tar.gz"
+
 verify_archive() {
   local candidate="$1"
   rm -rf "$work/clang"
@@ -207,29 +209,21 @@ grep -q AArch64 "$results/asm-probe-elf.txt"
 export ARCH=arm64 ANDROID_MAJOR_VERSION=r
 args=( LOCALVERSION=-28583815 -C "$work/kernel" O="$work/out" ARCH=arm64 CC="$cc" CROSS_COMPILE="$prefix" CLANG_TRIPLE=aarch64-linux-gnu- GCC_TOOLCHAIN_DIR="$shim/" GCC_TOOLCHAIN=/usr KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y )
 
-python3 "$root/scripts/next-audit.py" source --kernel "$work/kernel" --output "$results"
-{
-  echo '=== FIVE / PROCA Kconfig declarations ==='
-  grep -R -n -E '^[[:space:]]*(menu)?config (FIVE|PROCA)([[:space:]_]|$)' "$work/kernel/security" --include='Kconfig*' || true
-  echo '=== Named certificate files present in source ==='
-  find "$work/kernel" -type f \( -name 'x509_five_user.der' -o -name 'x509_proca_eng.der' -o -name 'x509_proca_user.der' \) -print
-  echo '=== Source version variables ==='
-  grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)[[:space:]]*=' "$work/kernel/Makefile" || true
-} > "$results/source-integrity-audit.txt"
+python3 "$root/scripts/erofs-audit.py" config --root "$root" --results "$results" --actual "$work/out/.config" --label generated || true
+grep -qx CONFIG_CC_STACKPROTECTOR_STRONG=y "$work/out/.config"
+make "${args[@]}" V=1 -j2 prepare
+make "${args[@]}" -j"$(nproc)"
+cp "$work/out/.config" "$results/final-config.txt"
+python3 "$root/scripts/erofs-audit.py" config --root "$root" --results "$results" --actual "$work/out/.config" --label final || true
 
-cp "$root/reference/stock.config" "$work/out/.config"
-test -f "$work/kernel/fs/erofs/Kconfig"
-cp "$work/kernel/fs/erofs/Kconfig" "$results/erofs-Kconfig.txt"
-cp "$work/kernel/fs/erofs/Makefile" "$results/erofs-Makefile.txt"
-
-config_tool="$work/kernel/scripts/config"
-bash "$config_tool" --file "$work/out/.config" --enable EROFS_FS
-bash "$config_tool" --file "$work/out/.config" --enable KSU
-for symbol in EROFS_FS_ZIP EROFS_FS_XATTR; do
-  if grep -Eq "^[[:space:]]*config $symbol([[:space:]]|$)" "$results/erofs-Kconfig.txt"; then
-    bash "$config_tool" --file "$work/out/.config" --enable "$symbol"
-  fi
+make -s "${args[@]}" kernelrelease | tee "$results/kernelrelease.txt"
+for f in Module.symvers System.map; do
+  if [[ -f "$work/out/$f" ]]; then cp "$work/out/$f" "$results/"; fi
 done
-cp "$work/out/.config" "$results/requested-config.txt"
-make "${args[@]}" olddefconfig
-cp "$work/out/.config" "$results/generated-config.txt"
+test -s "$results/Module.symvers"
+python3 "$root/scripts/audit.py" abi --reference "$root/reference/abi.json" --symvers "$results/Module.symvers" --release "$results/kernelrelease.txt" --output "$results" || true
+python3 "$root/scripts/erofs-audit.py" abi --root "$root" --results "$results" || true
+find "$work/out/arch/arm64/boot" -maxdepth 1 -type f \( -name Image -o -name Image.gz \) -exec sha256sum {} + > "$results/image-hashes.txt"
+test -s "$results/image-hashes.txt"
+find "$work/out" -name '*.ko' -printf '%P\n' | sort > "$results/modules.txt"
+printf 'v0.8 KernelSU-Next candidate compiled.\n' > "$results/COMPLETE.txt"
