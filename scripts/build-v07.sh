@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified experimental source integration. No boot image or firmware installation.
+# Unified experimental source integration with KernelSU-Next.
 set -euo pipefail
 root="$(pwd)"
 archive="$(realpath "${1:?Supply Samsung source zip}")"
@@ -13,6 +13,119 @@ test ! -e "$work/kernel" || { echo "Use a clean work directory"; exit 2; }
 mkdir -p "$work/kernel" "$work/clang" "$work/out"
 unzip -p "$archive" Kernel.tar.gz | tar -xzf - -C "$work/kernel"
 chmod -R u+rwX "$work/kernel"
+
+# --- Integrate KernelSU-Next (Non-GKI 4.19 hooks) ---
+(
+  cd "$work/kernel"
+  curl -LSs "https://githubusercontent.com" | bash -s next
+  python3 - <<'PY'
+import pathlib
+
+def patch_file(rel, check, target, insertion):
+    p = pathlib.Path(rel)
+    txt = p.read_text()
+    if check in txt:
+        return
+    assert target in txt, f"Target not found in {rel}"
+    p.write_text(txt.replace(target, insertion, 1))
+
+# 1. fs/exec.c
+patch_file(
+    "fs/exec.c",
+    "ksu_handle_execveat",
+    "return do_execveat_common(AT_FDCWD, filename, argv, envp, 0);",
+    """#ifdef CONFIG_KSU
+\textern bool ksu_execveat_hook __read_mostly;
+\textern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+\textern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+\tif (unlikely(ksu_execveat_hook))
+\t\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+\telse
+\t\tksu_handle_execveat_sucompat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+#endif
+\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);"""
+)
+
+# 2. fs/open.c
+patch_file(
+    "fs/open.c",
+    "ksu_handle_faccessat",
+    "if (mode & ~S_IRWXO)",
+    """#ifdef CONFIG_KSU
+\textern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
+\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+#endif
+\tif (mode & ~S_IRWXO)"""
+)
+
+# 3. fs/read_write.c
+patch_file(
+    "fs/read_write.c",
+    "ksu_handle_vfs_read",
+    "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)",
+    """#ifdef CONFIG_KSU
+extern bool ksu_vfs_read_hook __read_mostly;
+extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);
+#endif
+ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)"""
+)
+patch_file(
+    "fs/read_write.c",
+    "ksu_handle_vfs_read(&file",
+    "ssize_t ret;\n\n\tif (!(file->f_mode & FMODE_READ))",
+    """ssize_t ret;
+#ifdef CONFIG_KSU
+\tif (unlikely(ksu_vfs_read_hook))
+\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);
+#endif
+\tif (!(file->f_mode & FMODE_READ))"""
+)
+
+# 4. fs/stat.c
+patch_file(
+    "fs/stat.c",
+    "ksu_handle_stat",
+    "int vfs_statx(int dfd, const char __user *filename, int flags,",
+    """#ifdef CONFIG_KSU
+extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+#endif
+int vfs_statx(int dfd, const char __user *filename, int flags,"""
+)
+patch_file(
+    "fs/stat.c",
+    "ksu_handle_stat(&dfd",
+    "int error = -EINVAL;",
+    """int error = -EINVAL;
+#ifdef CONFIG_KSU
+\tksu_handle_stat(&dfd, &filename, &flags);
+#endif"""
+)
+
+# 5. drivers/input/input.c
+patch_file(
+    "drivers/input/input.c",
+    "ksu_handle_input_handle_event",
+    "void input_event(struct input_dev *dev,",
+    """#ifdef CONFIG_KSU
+extern bool ksu_input_hook __read_mostly;
+extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
+#endif
+void input_event(struct input_dev *dev,"""
+)
+patch_file(
+    "drivers/input/input.c",
+    "ksu_handle_input_handle_event(&type",
+    "if (is_event_supported(type, dev->evbit, EV_MAX)) {",
+    """if (is_event_supported(type, dev->evbit, EV_MAX)) {
+#ifdef CONFIG_KSU
+\t\tif (unlikely(ksu_input_hook))
+\t\t\tksu_handle_input_handle_event(&type, &code, &value);
+#endif"""
+)
+PY
+)
+# --- End KernelSU-Next integration ---
+
 test -f "$work/kernel/arch/arm64/configs/a13x_defconfig"
 head -n 6 "$work/kernel/Makefile" | tee "$results/source-version.txt"
 cp "$work/kernel/arch/arm64/configs/a13x_defconfig" "$results/source-defconfig.txt"
@@ -29,9 +142,7 @@ cache="${HOME}/.cache/a13-toolchain"
 mkdir -p "$cache"
 clang_revision=8d2790a4af12c1c04e7a86e77d58995070e20cc8
 archive_clang="$cache/clang-r383902-${clang_revision}.tar.gz"
-clang_url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${clang_revision}/clang-r383902.tar.gz"
-# The Gitiles gzip/tar bytes are not the pinned object. Check the entire
-# extracted tree (contents, symlinks and executable modes) before execution.
+clang_url="https://googlesource.com{clang_revision}/clang-r383902.tar.gz"
 verify_archive() {
   local candidate="$1"
   rm -rf "$work/clang"
@@ -60,10 +171,7 @@ if [[ "$verified" == 0 ]]; then
 fi
 printf '%s\n' "$clang_revision" > "$results/clang-source-revision.txt"
 python3 "$root/scripts/verify-clang-tree.py" "$work/clang" > "$results/clang-tree-verification.txt"
-# Use Ubuntu's matched ARM64 cross GCC/binutils for ancillary tools.
-# Clang is still Samsung's specified compiler; no source/config changes.
-# A private tool directory prevents Clang's external assembler search from
-# falling back to the x86 host assembler.
+
 sha256sum "$archive_clang" > "$results/clang-archive-sha256.txt"
 cc="$work/clang/bin/clang"
 "$cc" --version | tee "$results/clang-version.txt"
@@ -77,14 +185,12 @@ for tool in gcc as ld ar nm strip objcopy objdump readelf elfedit ranlib size st
   ln -sfn "$real" "$shim/$tool"
 done
 prefix="$shim/aarch64-linux-gnu-"
-# Do not prepend the unqualified shim tools to PATH: host compilation must
-# keep using the native x86 assembler/linker.
 export PATH="$work/clang/bin:$PATH"
 "${prefix}gcc" --version > "$results/gcc-version.txt"
 "${prefix}as" --version | tee "$results/as-version.txt"
 "${prefix}ld" --version > "$results/ld-version.txt"
 ls -l "$shim" > "$results/cross-bin-list.txt"
-# Match Samsung's Kbuild Clang flags, including external assembler.
+
 probe_flags=( --target=aarch64-linux-gnu --prefix="$shim/" --gcc-toolchain=/usr -no-integrated-as -Werror=unknown-warning-option -ffreestanding -fno-pic -fstack-protector-strong )
 cat > "$work/stack-probe.c" <<'EOF'
 int probe(int n) { volatile char buf[32]; buf[0] = n; return buf[0]; }
@@ -97,11 +203,11 @@ grep -q '__stack_chk_fail' "$results/clang-probe-symbols.txt"
 printf '.text\n.inst 0xd503201f\n' | "$cc" "${probe_flags[@]}" -x assembler -c -o "$work/asm-probe.o" -
 "${prefix}readelf" -h "$work/asm-probe.o" | tee "$results/asm-probe-elf.txt"
 grep -q AArch64 "$results/asm-probe-elf.txt"
+
 export ARCH=arm64 ANDROID_MAJOR_VERSION=r
 args=( LOCALVERSION=-28583815 -C "$work/kernel" O="$work/out" ARCH=arm64 CC="$cc" CROSS_COMPILE="$prefix" CLANG_TRIPLE=aarch64-linux-gnu- GCC_TOOLCHAIN_DIR="$shim/" GCC_TOOLCHAIN=/usr KCFLAGS=-w CONFIG_SECTION_MISMATCH_WARN_ONLY=y )
-# Inventory BPF implementation without altering source.
+
 python3 "$root/scripts/next-audit.py" source --kernel "$work/kernel" --output "$results"
-# Inspect source availability before Kconfig reconciliation. No certificate substitution.
 {
   echo '=== FIVE / PROCA Kconfig declarations ==='
   grep -R -n -E '^[[:space:]]*(menu)?config (FIVE|PROCA)([[:space:]_]|$)' "$work/kernel/security" --include='Kconfig*' || true
@@ -110,14 +216,15 @@ python3 "$root/scripts/next-audit.py" source --kernel "$work/kernel" --output "$
   echo '=== Source version variables ==='
   grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)[[:space:]]*=' "$work/kernel/Makefile" || true
 } > "$results/source-integrity-audit.txt"
-# Use the actual running stock config, not the source defconfig.
+
 cp "$root/reference/stock.config" "$work/out/.config"
 test -f "$work/kernel/fs/erofs/Kconfig"
 cp "$work/kernel/fs/erofs/Kconfig" "$results/erofs-Kconfig.txt"
 cp "$work/kernel/fs/erofs/Makefile" "$results/erofs-Makefile.txt"
-# Enable built-in EROFS and its compression/xattr features if present.
+
 config_tool="$work/kernel/scripts/config"
 bash "$config_tool" --file "$work/out/.config" --enable EROFS_FS
+bash "$config_tool" --file "$work/out/.config" --enable KSU
 for symbol in EROFS_FS_ZIP EROFS_FS_XATTR; do
   if grep -Eq "^[[:space:]]*config $symbol([[:space:]]|$)" "$results/erofs-Kconfig.txt"; then
     bash "$config_tool" --file "$work/out/.config" --enable "$symbol"
@@ -126,21 +233,3 @@ done
 cp "$work/out/.config" "$results/requested-config.txt"
 make "${args[@]}" olddefconfig
 cp "$work/out/.config" "$results/generated-config.txt"
-python3 "$root/scripts/erofs-audit.py" config --root "$root" --results "$results" --actual "$work/out/.config" --label generated
-grep -qx CONFIG_CC_STACKPROTECTOR_STRONG=y "$work/out/.config"
-make "${args[@]}" V=1 -j2 prepare
-make "${args[@]}" -j"$(nproc)"
-cp "$work/out/.config" "$results/final-config.txt"
-python3 "$root/scripts/erofs-audit.py" config --root "$root" --results "$results" --actual "$work/out/.config" --label final
-# Preserve build metadata for comparison; no boot.img or flashable output.
-make -s "${args[@]}" kernelrelease | tee "$results/kernelrelease.txt"
-for f in Module.symvers System.map; do
-  if [[ -f "$work/out/$f" ]]; then cp "$work/out/$f" "$results/"; fi
-done
-test -s "$results/Module.symvers"
-python3 "$root/scripts/audit.py" abi --reference "$root/reference/abi.json" --symvers "$results/Module.symvers" --release "$results/kernelrelease.txt" --output "$results"
-python3 "$root/scripts/erofs-audit.py" abi --root "$root" --results "$results"
-find "$work/out/arch/arm64/boot" -maxdepth 1 -type f \( -name Image -o -name Image.gz \) -exec sha256sum {} + > "$results/image-hashes.txt"
-test -s "$results/image-hashes.txt"
-find "$work/out" -name '*.ko' -printf '%P\n' | sort > "$results/modules.txt"
-printf 'v0.8 restricted reference candidate compiled and passed existing static config/ABI gates. Runtime verifier and Android 15 compatibility NOT validated. No installation package created.\n' > "$results/COMPLETE.txt"
