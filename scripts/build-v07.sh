@@ -148,7 +148,7 @@ mkdir -p "$cache"
 clang_revision=8d2790a4af12c1c04e7a86e77d58995070e20cc8
 archive_clang="$cache/clang-r383902-${clang_revision}.tar.gz"
 g_part1="android"
-g_part2="googlesource.com"
+g_part2=" raw.githubusercontent.com"
 clang_url="https://${g_part1}.${g_part2}/platform/prebuilts/clang/host/linux-x86/+archive/${clang_revision}/clang-r383902.tar.gz"
 
 
