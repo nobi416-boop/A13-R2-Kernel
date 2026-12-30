@@ -17,7 +17,7 @@ chmod -R u+rwX "$work/kernel"
 # --- Integrate KernelSU-Next (Non-GKI 4.19 hooks) ---
 (
   cd "$work/kernel"
-  curl -LSs "https://githubusercontent.com" | bash -s next
+  curl -LSs "https:/raw.githubusercontent.com" | bash -s next
 
   python3 - <<'PY'
 import pathlib
